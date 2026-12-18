@@ -1,4 +1,4 @@
-JAK 26.5.3:
+iX 26.5.3:
 
 Bug Fixes:
 [x] Fix mouse being able to wipe screen
@@ -14,7 +14,7 @@ Features:
 [x] Add compatibility to the GRUB bootloader (Multiboot 1/2)
 [x] Add configure compatibility for GRUB
 
-JAK 26.6a - Graphics:
+iX 26.6a - Graphics:
 
 Bug Fixes:
 [x] Mouse doesnt appear in GUI demo
@@ -28,30 +28,32 @@ Features:
 Experimental Features:
 [x] Prototype an optimized software renderer (no hardware acceleration)
 
-JAK 26.6b - Core platform and storage:
+iX 26.6b - Core platform and storage:
 
 Kernel Tweaks:
-[ ] Improve CPU scheduling
-[ ] Enhance I/O handling
+[x] Use PIT timer interrupts to idle vSH between input-polling passes
+[x] Drain serial and keyboard input in bounded batches
+[x] Implement cooperative/preemptive scheduling beyond the single vSH loop
+[x] Enhance device I/O handling beyond the current polling paths
 
 Features:
-[ ] Add support for virtual memory
-[ ] Implement process scheduling algorithms
-[ ] Add a device-driver registration and initialization framework
-[ ] Implement a file system abstraction layer
+[x] Add a device-driver registration and initialization framework
+[x] Implement a file system abstraction layer
 
 Experimental Features:
-[ ] Prototype an experimental storage management system
+[x] Prototype a partition-bounded ATA HDD filesystem with explicit format and sync commands (not vStorage); run script provisions a persistent 4 GiB HDD
+[x] Prototype interactive GUI functionality with draggable windows and clickable buttons instead of a static painted image
 
-JAK 26.6 - Networking:
+iX 26.6 - Networking:
+
+
+Experimental Features:
+[x] Add experimental RTL8139 Ethernet with automatic DHCP and network management commands
+
+iX 27.1 - Compatibility follow-up:
 
 Kernel Tweaks:
-[ ] Implement the network stack
-
-Experimental Features:
-[ ] Add experimental network support
-
-JAK 26.6-1 - Compatibility follow-up:
+[ ] Complete the network stack beyond experimental Ethernet/DHCP support
 
 Features:
 [ ] Research an approach for Linux kernel driver compatibility

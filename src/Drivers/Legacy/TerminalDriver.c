@@ -1,8 +1,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "../../kernel_utils.h"
+#include "../../kernel/kernel_utils.h"
 #include "../DriverState.h"
+#include "../Latest/DriverFramework.h"
 #include "TerminalDriver.h"
 
 static const size_t VGA_WIDTH = 80;
@@ -82,6 +83,7 @@ static const uint8_t CMOS_REG_STATUS_A = 0x0A;
 static const uint8_t CMOS_NMI_DISABLE = 0x80;
 static const uint16_t PORT_ATA_PRIMARY_BASE = 0x01F0;
 static const uint16_t PORT_ATA_PRIMARY_STATUS = 0x01F7;
+static const uint16_t PORT_ATA_PRIMARY_ALT_STATUS = 0x03F6;
 static const uint16_t PORT_ATA_PRIMARY_SECCOUNT = 0x01F2;
 static const uint16_t PORT_ATA_PRIMARY_LBA0 = 0x01F3;
 static const uint16_t PORT_ATA_PRIMARY_LBA1 = 0x01F4;
@@ -89,12 +91,15 @@ static const uint16_t PORT_ATA_PRIMARY_LBA2 = 0x01F5;
 static const uint16_t PORT_ATA_PRIMARY_DRIVE = 0x01F6;
 static const uint16_t PORT_ATA_PRIMARY_COMMAND = 0x01F7;
 static const uint16_t PORT_ATA_PRIMARY_DATA = 0x01F0;
+static const uint8_t ATA_CMD_IDENTIFY = 0xEC;
 static const uint16_t PORT_PCI_CONFIG_ADDRESS = 0x0CF8;
 static const uint16_t PORT_PCI_CONFIG_DATA = 0x0CFC;
 static const uint8_t ATA_CMD_READ_PIO = 0x20;
 static const uint8_t ATA_CMD_WRITE_PIO = 0x30;
+static const uint8_t ATA_CMD_CACHE_FLUSH = 0xE7;
 static const uint16_t PORT_NOT_APPLICABLE = 0xFFFF;
 static const size_t SERIAL_TRANSMIT_MAX_RETRIES = 8192u;
+static const uint32_t ATA_STATUS_WAIT_LIMIT = 250000u;
 
 uint8_t terminal_vga_enabled = 1;
 uint8_t serial_console_enabled;
@@ -108,6 +113,16 @@ uint8_t ps2_mouse_available;
 
 static uint8_t mouse_packet[3];
 static uint8_t mouse_packet_index;
+static volatile uint8_t keyboard_irq_active;
+static volatile uint8_t keyboard_queue_head;
+static volatile uint8_t keyboard_queue_tail;
+static volatile uint8_t keyboard_queue[128];
+static volatile uint8_t keyboard_queue_overflow;
+static uint16_t ata_identify_data[256];
+static uint32_t ata_capacity_sectors;
+static uint8_t ata_initialized;
+static uint8_t ata_device_ready;
+static uint8_t ata_flush_supported;
 
 volatile uint8_t* framebuffer_memory;
 uint32_t framebuffer_width;
@@ -747,17 +762,25 @@ static void terminal_backspace(void) {
     else { framebuffer_draw_glyph(' ', terminal_col, terminal_row); }
 }
 
-static void driver_status_push(const char* name, uint16_t io_base, uint8_t ready) {
-    if (driver_status_count >= DRIVER_STATUS_CAPACITY) { driver_status_overflowed = 1; return; }
-    driver_statuses[driver_status_count++] = (struct driver_status){ name, io_base, ready };
-}
-
 static uint32_t pci_config_read(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset) {
     uint32_t address = 0x80000000u | ((uint32_t)bus << 16) |
                        ((uint32_t)device << 11) | ((uint32_t)function << 8) |
                        ((uint32_t)offset & 0xFCu);
     port_write_u32(PORT_PCI_CONFIG_ADDRESS, address);
     return port_read_u32(PORT_PCI_CONFIG_DATA);
+}
+
+uint32_t pci_config_read32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset) {
+    return pci_config_read(bus, device, function, offset);
+}
+
+void pci_config_write32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset,
+                        uint32_t value) {
+    uint32_t address = 0x80000000u | ((uint32_t)bus << 16) |
+                       ((uint32_t)device << 11) | ((uint32_t)function << 8) |
+                       ((uint32_t)offset & 0xFCu);
+    port_write_u32(PORT_PCI_CONFIG_ADDRESS, address);
+    port_write_u32(PORT_PCI_CONFIG_DATA, value);
 }
 
 void pci_detect_devices(void) {
@@ -890,24 +913,134 @@ uint8_t mouse_poll_packet(int8_t* dx, int8_t* dy, uint8_t* buttons) {
     return 1u;
 }
 
-void detect_drivers(void) {
-    uint8_t status; driver_status_count = 0; driver_status_overflowed = 0;
-    driver_status_push("VGA text", PORT_VGA_STATUS, vga_text_available);
-    driver_status_push("VBE framebuffer", PORT_NOT_APPLICABLE, framebuffer_video_enabled);
-    status = port_read_u8(PORT_PS2_STATUS); driver_status_push("PS/2 keyboard", PORT_PS2_STATUS, status_is_present(status));
-    ps2_keyboard_available = status_is_present(status);
+static uint8_t driver_initialize_vga(void) {
+    return vga_text_available;
+}
+
+static uint8_t driver_initialize_framebuffer(void) {
+    return framebuffer_video_enabled;
+}
+
+static uint8_t driver_initialize_keyboard(void) {
+    ps2_keyboard_available = status_is_present(port_read_u8(PORT_PS2_STATUS));
+    return ps2_keyboard_available;
+}
+
+static uint8_t driver_initialize_mouse(void) {
     mouse_try_initialize();
-    driver_status_push("PS/2 mouse", PORT_PS2_STATUS, ps2_mouse_available);
-    status = port_read_u8(PORT_PIT_COMMAND); driver_status_push("PIT timer", PORT_PIT_CHANNEL0, status_is_present(status));
-    status = port_read_u8(PORT_COM1 + 5); driver_status_push("Serial COM1", PORT_COM1, status_is_present(status));
-    port_write_u8(PORT_CMOS_INDEX, (uint8_t)(CMOS_NMI_DISABLE | CMOS_REG_STATUS_A)); status = port_read_u8(PORT_CMOS_DATA); driver_status_push("CMOS RTC", PORT_CMOS_INDEX, status_is_present(status)); port_write_u8(PORT_CMOS_INDEX, CMOS_REG_STATUS_A);
-    status = port_read_u8(PORT_ATA_PRIMARY_STATUS); driver_status_push("ATA primary", PORT_ATA_PRIMARY_BASE, status_is_present(status));
+    return ps2_mouse_available;
+}
+
+static uint8_t driver_initialize_pit(void) {
+    return status_is_present(port_read_u8(PORT_PIT_COMMAND));
+}
+
+static uint8_t driver_initialize_serial(void) {
+    return status_is_present(port_read_u8(PORT_COM1 + 5u)) && serial_console_enabled;
+}
+
+static uint8_t driver_initialize_cmos(void) {
+    port_write_u8(PORT_CMOS_INDEX, (uint8_t)(CMOS_NMI_DISABLE | CMOS_REG_STATUS_A));
+    uint8_t status = status_is_present(port_read_u8(PORT_CMOS_DATA));
+    port_write_u8(PORT_CMOS_INDEX, CMOS_REG_STATUS_A);
+    return status;
+}
+
+static uint8_t driver_initialize_ata(void) {
+    return disk_try_initialize();
+}
+
+void detect_drivers(void) {
+    static const struct driver_descriptor builtins[] = {
+        { "VGA text", PORT_VGA_STATUS, driver_initialize_vga },
+        { "VBE framebuffer", PORT_NOT_APPLICABLE, driver_initialize_framebuffer },
+        { "PS/2 keyboard", PORT_PS2_STATUS, driver_initialize_keyboard },
+        { "PS/2 mouse", PORT_PS2_STATUS, driver_initialize_mouse },
+        { "PIT timer", PORT_PIT_CHANNEL0, driver_initialize_pit },
+        { "Serial COM1", PORT_COM1, driver_initialize_serial },
+        { "CMOS RTC", PORT_CMOS_INDEX, driver_initialize_cmos },
+        { "ATA PIO HDD", PORT_ATA_PRIMARY_BASE, driver_initialize_ata }
+    };
+    for (size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++) {
+        (void)driver_register(&builtins[i]);
+    }
+    driver_initialize_all();
     pci_detect_devices();
+}
+
+uint8_t keyboard_irq_enable(void) {
+    if (!ps2_keyboard_available || !ps2_wait_input_clear(200000u)) {
+        return 0u;
+    }
+
+    ps2_flush_output();
+    port_write_u8(PORT_KEYBOARD_COMMAND, 0x20u);
+    uint8_t status = 0u;
+    uint8_t have_config = 0u;
+    for (uint32_t spin = 0; spin < 200000u; spin++) {
+        status = port_read_u8(PORT_PS2_STATUS);
+        if ((status & 0x01u) != 0u) {
+            if ((status & 0x20u) != 0u) {
+                (void)port_read_u8(PORT_PS2_DATA);
+                continue;
+            }
+            have_config = 1u;
+            break;
+        }
+    }
+    if (!have_config) {
+        return 0u;
+    }
+
+    uint8_t config = port_read_u8(PORT_PS2_DATA);
+    config = (uint8_t)((config | 0x01u) & (uint8_t)~0x10u);
+    if (!ps2_wait_input_clear(200000u)) {
+        return 0u;
+    }
+    port_write_u8(PORT_KEYBOARD_COMMAND, 0x60u);
+    if (!ps2_wait_input_clear(200000u)) {
+        return 0u;
+    }
+    port_write_u8(PORT_PS2_DATA, config);
+    keyboard_queue_head = 0u;
+    keyboard_queue_tail = 0u;
+    keyboard_queue_overflow = 0u;
+    keyboard_irq_active = 1u;
+    return 1u;
+}
+
+void keyboard_irq_handler(void) {
+    uint8_t status = port_read_u8(PORT_PS2_STATUS);
+    if ((status & 0x01u) != 0u && (status & 0x20u) == 0u) {
+        uint8_t scancode = port_read_u8(PORT_PS2_DATA);
+        uint8_t next = (uint8_t)((keyboard_queue_head + 1u) & 0x7Fu);
+        if (next != keyboard_queue_tail) {
+            keyboard_queue[keyboard_queue_head] = scancode;
+            keyboard_queue_head = next;
+        } else {
+            keyboard_queue_overflow = 1u;
+        }
+    }
+    port_write_u8(0x20u, 0x20u);
+}
+
+uint8_t keyboard_queue_overflowed(void) {
+    return keyboard_queue_overflow;
 }
 
 uint8_t keyboard_poll_scancode(void) {
     if (!ps2_keyboard_available) {
         return 0;
+    }
+
+    if (keyboard_irq_active) {
+        uint8_t tail = keyboard_queue_tail;
+        if (tail == keyboard_queue_head) {
+            return 0u;
+        }
+        uint8_t scancode = keyboard_queue[tail];
+        keyboard_queue_tail = (uint8_t)((tail + 1u) & 0x7Fu);
+        return scancode;
     }
 
     uint8_t status = port_read_u8(PORT_PS2_STATUS);
@@ -922,91 +1055,172 @@ void platform_request_reboot(void) {
     port_write_u8(PORT_KEYBOARD_COMMAND, 0xFE);
 }
 
-static uint8_t ata_wait_bsy_clear_timed(uint32_t limit) {
+static void ata_delay_400ns(void) {
+    for (size_t i = 0; i < 4u; i++) {
+        (void)port_read_u8(PORT_ATA_PRIMARY_ALT_STATUS);
+    }
+}
+
+static uint8_t ata_wait_status(uint8_t require_data, uint32_t limit) {
     for (uint32_t spin = 0; spin < limit; spin++) {
-        if ((port_read_u8(PORT_ATA_PRIMARY_STATUS) & 0x80u) == 0) {
+        uint8_t status = port_read_u8(PORT_ATA_PRIMARY_STATUS);
+        if (status == 0u || status == 0xFFu) {
+            return 0u;
+        }
+        if ((status & 0x80u) != 0u) {
+            continue;
+        }
+        if ((status & 0x21u) != 0u) {
+            return 0u;
+        }
+        if (!require_data || (status & 0x08u) != 0u) {
             return 1u;
         }
     }
     return 0u;
 }
 
-static uint8_t ata_wait_drq_set_timed(uint32_t limit) {
-    for (uint32_t spin = 0; spin < limit; spin++) {
-        if ((port_read_u8(PORT_ATA_PRIMARY_STATUS) & 0x08u) != 0) {
-            return 1u;
-        }
-    }
-    return 0u;
-}
+static uint8_t ata_identify_primary_master(void) {
+    ata_initialized = 1u;
+    ata_device_ready = 0u;
+    ata_capacity_sectors = 0u;
 
-uint8_t disk_try_initialize(void) {
+    port_write_u8(PORT_ATA_PRIMARY_DRIVE, 0xA0u);
+    ata_delay_400ns();
     uint8_t status = port_read_u8(PORT_ATA_PRIMARY_STATUS);
-    return (status != 0xFFu) ? 1u : 0u;
-}
-
-uint8_t disk_read_sectors(uint32_t lba, uint8_t count, void* buffer) {
-    if (buffer == 0 || count == 0) {
-        return 0;
+    if (status == 0u || status == 0xFFu) {
+        return 0u;
     }
 
-    if (!ata_wait_bsy_clear_timed(250000u)) {
-        return 0;
+    if (!ata_wait_status(0u, ATA_STATUS_WAIT_LIMIT)) {
+        return 0u;
     }
-    port_write_u8(PORT_ATA_PRIMARY_DRIVE, (uint8_t)(0xE0u | ((lba >> 24) & 0x0Fu)));
-    port_write_u8(PORT_ATA_PRIMARY_SECCOUNT, count);
-    port_write_u8(PORT_ATA_PRIMARY_LBA0, (uint8_t)lba);
-    port_write_u8(PORT_ATA_PRIMARY_LBA1, (uint8_t)(lba >> 8));
-    port_write_u8(PORT_ATA_PRIMARY_LBA2, (uint8_t)(lba >> 16));
-    port_write_u8(PORT_ATA_PRIMARY_COMMAND, ATA_CMD_READ_PIO);
-    if (!ata_wait_drq_set_timed(250000u)) {
-        return 0;
-    }
+    port_write_u8(PORT_ATA_PRIMARY_SECCOUNT, 0u);
+    port_write_u8(PORT_ATA_PRIMARY_LBA0, 0u);
+    port_write_u8(PORT_ATA_PRIMARY_LBA1, 0u);
+    port_write_u8(PORT_ATA_PRIMARY_LBA2, 0u);
+    port_write_u8(PORT_ATA_PRIMARY_COMMAND, ATA_CMD_IDENTIFY);
 
-    uint16_t* data = (uint16_t*)buffer;
-    for (uint32_t sector = 0; sector < count; sector++) {
-        for (uint32_t word = 0; word < 256u; word++) {
-            uint16_t value;
-            __asm__ volatile ("inw %1, %0" : "=a"(value) : "dN"(PORT_ATA_PRIMARY_DATA));
-            data[sector * 256u + word] = value;
+    uint8_t ready = 0u;
+    for (uint32_t spin = 0; spin < ATA_STATUS_WAIT_LIMIT; spin++) {
+        status = port_read_u8(PORT_ATA_PRIMARY_STATUS);
+        if (status == 0u || status == 0xFFu) {
+            return 0u;
         }
-        if (!ata_wait_bsy_clear_timed(250000u) || !ata_wait_drq_set_timed(250000u)) {
-            return 0;
+        if ((status & 0x80u) != 0u) {
+            continue;
+        }
+        if (port_read_u8(PORT_ATA_PRIMARY_LBA1) != 0u ||
+            port_read_u8(PORT_ATA_PRIMARY_LBA2) != 0u ||
+            (status & 0x21u) != 0u) {
+            return 0u;
+        }
+        if ((status & 0x08u) != 0u) {
+            ready = 1u;
+            break;
         }
     }
+    if (!ready) {
+        return 0u;
+    }
 
+    for (size_t i = 0; i < 256u; i++) {
+        __asm__ volatile ("inw %1, %0" : "=a"(ata_identify_data[i]) : "dN"(PORT_ATA_PRIMARY_DATA));
+    }
+    if ((ata_identify_data[49] & 0x0200u) == 0u) {
+        return 0u;
+    }
+
+    uint32_t sectors = (uint32_t)ata_identify_data[60] |
+                       ((uint32_t)ata_identify_data[61] << 16);
+    if (sectors == 0u) {
+        return 0u;
+    }
+    ata_capacity_sectors = sectors > 0x10000000u ? 0x10000000u : sectors;
+    ata_flush_supported = ((ata_identify_data[83] & 0xC000u) == 0x4000u &&
+                           (ata_identify_data[83] & 0x1000u) != 0u);
+    ata_device_ready = 1u;
     return 1u;
 }
 
-uint8_t disk_write_sectors(uint32_t lba, uint8_t count, const void* buffer) {
-    if (buffer == 0 || count == 0) {
-        return 0;
+uint8_t disk_try_initialize(void) {
+    if (!ata_initialized) {
+        return ata_identify_primary_master();
+    }
+    return ata_device_ready;
+}
+
+uint32_t disk_sector_count(void) {
+    return ata_device_ready ? ata_capacity_sectors : 0u;
+}
+
+static uint8_t ata_begin_transfer(uint32_t lba, uint8_t count, uint8_t command) {
+    if (!ata_device_ready || count == 0u || lba >= ata_capacity_sectors ||
+        (uint32_t)count > ata_capacity_sectors - lba ||
+        lba > 0x0FFFFFFFu || (uint32_t)(count - 1u) > 0x0FFFFFFFu - lba ||
+        !ata_wait_status(0u, ATA_STATUS_WAIT_LIMIT)) {
+        return 0u;
     }
 
-    if (!ata_wait_bsy_clear_timed(250000u)) {
-        return 0;
-    }
     port_write_u8(PORT_ATA_PRIMARY_DRIVE, (uint8_t)(0xE0u | ((lba >> 24) & 0x0Fu)));
+    ata_delay_400ns();
+    if (!ata_wait_status(0u, ATA_STATUS_WAIT_LIMIT)) {
+        return 0u;
+    }
     port_write_u8(PORT_ATA_PRIMARY_SECCOUNT, count);
     port_write_u8(PORT_ATA_PRIMARY_LBA0, (uint8_t)lba);
     port_write_u8(PORT_ATA_PRIMARY_LBA1, (uint8_t)(lba >> 8));
     port_write_u8(PORT_ATA_PRIMARY_LBA2, (uint8_t)(lba >> 16));
-    port_write_u8(PORT_ATA_PRIMARY_COMMAND, ATA_CMD_WRITE_PIO);
-    if (!ata_wait_drq_set_timed(250000u)) {
-        return 0;
+    port_write_u8(PORT_ATA_PRIMARY_COMMAND, command);
+    return 1u;
+}
+
+uint8_t disk_read_sectors(uint32_t lba, uint8_t count, void* buffer) {
+    if (buffer == 0 || !ata_begin_transfer(lba, count, ATA_CMD_READ_PIO)) {
+        return 0u;
     }
 
-    const uint16_t* data = (const uint16_t*)buffer;
+    uint8_t* data = (uint8_t*)buffer;
     for (uint32_t sector = 0; sector < count; sector++) {
+        if (!ata_wait_status(1u, ATA_STATUS_WAIT_LIMIT)) {
+            return 0u;
+        }
         for (uint32_t word = 0; word < 256u; word++) {
-            uint16_t value = data[sector * 256u + word];
+            uint16_t value;
+            __asm__ volatile ("inw %1, %0" : "=a"(value) : "dN"(PORT_ATA_PRIMARY_DATA));
+            size_t byte_index = (size_t)sector * FS_DISK_BLOCK_SIZE + (size_t)word * 2u;
+            data[byte_index] = (uint8_t)value;
+            data[byte_index + 1u] = (uint8_t)(value >> 8);
+        }
+    }
+    return ata_wait_status(0u, ATA_STATUS_WAIT_LIMIT);
+}
+
+uint8_t disk_write_sectors(uint32_t lba, uint8_t count, const void* buffer) {
+    if (buffer == 0 || !ata_begin_transfer(lba, count, ATA_CMD_WRITE_PIO)) {
+        return 0u;
+    }
+
+    const uint8_t* data = (const uint8_t*)buffer;
+    for (uint32_t sector = 0; sector < count; sector++) {
+        if (!ata_wait_status(1u, ATA_STATUS_WAIT_LIMIT)) {
+            return 0u;
+        }
+        for (uint32_t word = 0; word < 256u; word++) {
+            size_t byte_index = (size_t)sector * FS_DISK_BLOCK_SIZE + (size_t)word * 2u;
+            uint16_t value = (uint16_t)data[byte_index] | ((uint16_t)data[byte_index + 1u] << 8);
             __asm__ volatile ("outw %0, %1" : : "a"(value), "dN"(PORT_ATA_PRIMARY_DATA));
         }
-        if (!ata_wait_bsy_clear_timed(250000u) || !ata_wait_drq_set_timed(250000u)) {
-            return 0;
+    }
+    if (!ata_wait_status(0u, ATA_STATUS_WAIT_LIMIT)) {
+        return 0u;
+    }
+    if (ata_flush_supported) {
+        port_write_u8(PORT_ATA_PRIMARY_COMMAND, ATA_CMD_CACHE_FLUSH);
+        if (!ata_wait_status(0u, ATA_STATUS_WAIT_LIMIT)) {
+            return 0u;
         }
     }
-
     return 1u;
 }
 

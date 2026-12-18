@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { DRIVER_STATUS_CAPACITY = 8 };
+enum { DRIVER_STATUS_CAPACITY = 16 };
 enum { PCI_DEVICE_CAPACITY = 32 };
 
 enum {
@@ -129,6 +129,7 @@ extern size_t framebuffer_text_rows;
 
 extern const struct multiboot_info* boot_mbi;
 extern uint32_t kernel_poll_ticks;
+extern volatile uint32_t kernel_timer_ticks;
 extern uint8_t boot_mb2_mem_available;
 extern uint32_t boot_mb2_mem_lower;
 extern uint32_t boot_mb2_mem_upper;

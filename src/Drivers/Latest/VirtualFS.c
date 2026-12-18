@@ -1,57 +1,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "../../kernel_utils.h"
+#include "../../kernel/kernel_utils.h"
 #include "../DriverState.h"
 #include "TerminalDriver.h"
 #include "VirtualFS.h"
 
-struct fs_disk_superblock {
-    uint32_t signature;
-    uint32_t version;
-    uint32_t total_blocks;
-    uint32_t meta_blocks;
-    uint32_t data_blocks;
-    uint32_t root_node_index;
-    uint32_t node_count;
-    uint32_t name_count;
-    uint32_t dirty_generation;
-    uint32_t reserved[7];
-} __attribute__((packed));
-
-struct fs_disk_node {
-    uint8_t in_use;
-    uint8_t kind;
-    uint8_t executable;
-    uint8_t reserved0;
-    int32_t parent_index;
-    int32_t first_child_index;
-    int32_t next_sibling_index;
-    uint32_t name_offset;
-    uint32_t name_length;
-    uint32_t content_offset;
-    uint32_t content_length;
-    uint32_t content_capacity;
-    char name[FS_MAX_NAME];
-    char content[FS_MAX_CONTENT];
-} __attribute__((packed));
-
-struct fs_disk_name_entry {
-    uint32_t node_index;
-    uint32_t parent_index;
-    uint32_t name_offset;
-    uint32_t name_length;
-    uint8_t kind;
-    uint8_t flags;
-    uint16_t reserved;
-} __attribute__((packed));
-
-static struct vfs_node vfs_nodes[VFS_NODE_CAPACITY];
+static struct fs_node vfs_nodes[VFS_NODE_CAPACITY];
 static int vfs_root_index;
 struct fs_stats fs_current_stats;
-
-enum { VFS_DISK_IMAGE_SECTORS = 160u };
-static uint8_t vfs_disk_image[VFS_DISK_IMAGE_SECTORS * FS_DISK_BLOCK_SIZE];
 
 static void vfs_stats_refresh(void) {
     uint32_t used_nodes = 0u;
@@ -267,7 +224,7 @@ int vfs_lookup(const char* path) {
     return vfs_find_child(parent, leaf);
 }
 
-const struct vfs_node* vfs_get_node(int index) {
+const struct fs_node* vfs_get_node(int index) {
     if (index < 0 || index >= (int)VFS_NODE_CAPACITY || !vfs_nodes[index].in_use) {
         return 0;
     }
@@ -423,237 +380,132 @@ int vfs_remove(const char* path) {
     return 0;
 }
 
-int vfs_disk_export(void* superblock_out, void* nodes_out, size_t nodes_capacity, size_t* node_count_out, void* names_out, size_t names_capacity, size_t* name_count_out) {
-    if (superblock_out == 0 || nodes_out == 0 || node_count_out == 0 || names_out == 0 || name_count_out == 0) {
+static size_t vfs_bounded_length(const char* text, size_t capacity) {
+    size_t length = 0;
+    while (length < capacity && text[length] != '\0') {
+        length++;
+    }
+    return length;
+}
+
+int vfs_snapshot_export(struct vfs_snapshot_node* nodes, size_t capacity) {
+    if (nodes == 0 || capacity < VFS_NODE_CAPACITY) {
         return -1;
     }
 
-    struct fs_disk_superblock* superblock = (struct fs_disk_superblock*)superblock_out;
-    struct fs_disk_node* nodes = (struct fs_disk_node*)nodes_out;
-    struct fs_disk_name_entry* names = (struct fs_disk_name_entry*)names_out;
-    size_t node_count = 0;
-    size_t name_count = 0;
+    for (size_t i = 0; i < VFS_NODE_CAPACITY; i++) {
+        const struct fs_node* source = &vfs_nodes[i];
+        struct vfs_snapshot_node* target = &nodes[i];
+        target->in_use = source->in_use;
+        target->type = source->type;
+        target->executable = source->executable;
+        target->reserved = 0u;
+        target->parent_index = source->parent_index;
+        target->content_length = (uint32_t)source->content_length;
+        for (size_t j = 0; j < VFS_NAME_CAPACITY; j++) {
+            target->name[j] = '\0';
+        }
+        for (size_t j = 0; j < VFS_CONTENT_CAPACITY; j++) {
+            target->content[j] = '\0';
+        }
+        for (size_t j = 0; j + 1u < VFS_NAME_CAPACITY && source->name[j] != '\0'; j++) {
+            target->name[j] = source->name[j];
+        }
+        size_t content_length = source->content_length;
+        if (content_length >= VFS_CONTENT_CAPACITY) {
+            return -1;
+        }
+        for (size_t j = 0; j < content_length; j++) {
+            target->content[j] = source->content[j];
+        }
+    }
+    return 0;
+}
 
-    superblock->signature = FS_DISK_SIGNATURE;
-    superblock->version = FS_VERSION;
-    superblock->total_blocks = FS_TOTAL_BLOCKS;
-    superblock->meta_blocks = FS_META_BLOCKS;
-    superblock->data_blocks = FS_DATA_BLOCKS;
-    superblock->root_node_index = (uint32_t)vfs_root_index;
+int vfs_snapshot_import(const struct vfs_snapshot_node* nodes, size_t count) {
+    if (nodes == 0 || count != VFS_NODE_CAPACITY ||
+        !nodes[0].in_use || nodes[0].in_use != 1u ||
+        nodes[0].type != VFS_NODE_DIR || nodes[0].parent_index != -1 ||
+        vfs_bounded_length(nodes[0].name, VFS_NAME_CAPACITY) != 1u ||
+        nodes[0].name[0] != '/' || nodes[0].content_length != 0u) {
+        return -1;
+    }
 
-    for (size_t i = 0; i < VFS_NODE_CAPACITY && node_count < nodes_capacity && name_count < names_capacity; i++) {
+    for (size_t i = 0; i < VFS_NODE_CAPACITY; i++) {
+        const struct vfs_snapshot_node* node = &nodes[i];
+        if (!node->in_use) {
+            continue;
+        }
+        if (node->in_use != 1u || node->type > VFS_NODE_EXECUTABLE ||
+            node->executable > 1u || node->content_length >= VFS_CONTENT_CAPACITY ||
+            vfs_bounded_length(node->name, VFS_NAME_CAPACITY) == VFS_NAME_CAPACITY ||
+            vfs_bounded_length(node->content, VFS_CONTENT_CAPACITY) == VFS_CONTENT_CAPACITY ||
+            node->content[node->content_length] != '\0') {
+            return -1;
+        }
+        if (i != 0) {
+            size_t name_length = vfs_bounded_length(node->name, VFS_NAME_CAPACITY);
+            if (node->parent_index < 0 || node->parent_index >= (int32_t)VFS_NODE_CAPACITY ||
+                !nodes[node->parent_index].in_use || nodes[node->parent_index].type != VFS_NODE_DIR ||
+                name_length == 0u) {
+                return -1;
+            }
+            for (size_t j = 0; j < name_length; j++) {
+                if (node->name[j] == '/') {
+                    return -1;
+                }
+            }
+            for (size_t j = 1; j < i; j++) {
+                if (nodes[j].in_use && nodes[j].parent_index == node->parent_index &&
+                    kernel_streq(nodes[j].name, node->name)) {
+                    return -1;
+                }
+            }
+
+            int32_t ancestor = node->parent_index;
+            size_t depth = 0;
+            while (ancestor > 0 && depth++ < VFS_NODE_CAPACITY) {
+                if (ancestor >= (int32_t)VFS_NODE_CAPACITY || !nodes[ancestor].in_use) {
+                    return -1;
+                }
+                ancestor = nodes[ancestor].parent_index;
+            }
+            if (ancestor != 0) {
+                return -1;
+            }
+        }
+    }
+
+    vfs_init();
+    for (size_t i = 0; i < VFS_NODE_CAPACITY; i++) {
+        const struct vfs_snapshot_node* source = &nodes[i];
+        struct fs_node* target = &vfs_nodes[i];
+        target->in_use = source->in_use;
+        target->type = source->type;
+        target->executable = source->executable;
+        target->parent_index = source->parent_index;
+        target->first_child_index = -1;
+        target->next_sibling_index = -1;
+        target->content_length = source->content_length;
+        for (size_t j = 0; j < VFS_NAME_CAPACITY; j++) {
+            target->name[j] = source->name[j];
+        }
+        for (size_t j = 0; j < VFS_CONTENT_CAPACITY; j++) {
+            target->content[j] = source->content[j];
+        }
+    }
+    vfs_root_index = 0;
+    for (size_t i = 1; i < VFS_NODE_CAPACITY; i++) {
         if (!vfs_nodes[i].in_use) {
             continue;
         }
-
-        nodes[node_count].in_use = 1u;
-        nodes[node_count].kind = vfs_nodes[i].type;
-        nodes[node_count].executable = vfs_nodes[i].executable;
-        nodes[node_count].reserved0 = 0u;
-        nodes[node_count].parent_index = vfs_nodes[i].parent_index;
-        nodes[node_count].first_child_index = vfs_nodes[i].first_child_index;
-        nodes[node_count].next_sibling_index = vfs_nodes[i].next_sibling_index;
-        nodes[node_count].name_offset = (uint32_t)(name_count * FS_MAX_NAME);
-        nodes[node_count].name_length = 0u;
-        nodes[node_count].content_offset = 0u;
-        nodes[node_count].content_length = (uint32_t)vfs_nodes[i].content_length;
-        nodes[node_count].content_capacity = FS_MAX_CONTENT;
-        for (size_t j = 0; j < FS_MAX_NAME; j++) {
-            nodes[node_count].name[j] = '\0';
-        }
-        for (size_t j = 0; j < FS_MAX_NAME - 1 && vfs_nodes[i].name[j] != '\0'; j++) {
-            nodes[node_count].name[j] = vfs_nodes[i].name[j];
-            nodes[node_count].name_length++;
-        }
-        for (size_t j = 0; j < FS_MAX_NAME; j++) {
-            ((char*)names)[name_count * FS_MAX_NAME + j] = '\0';
-        }
-        for (size_t j = 0; j < FS_MAX_NAME - 1 && vfs_nodes[i].name[j] != '\0'; j++) {
-            ((char*)names)[name_count * FS_MAX_NAME + j] = vfs_nodes[i].name[j];
-        }
-        names[name_count].node_index = (uint32_t)node_count;
-        names[name_count].parent_index = (uint32_t)vfs_nodes[i].parent_index;
-        names[name_count].name_offset = nodes[node_count].name_offset;
-        names[name_count].name_length = nodes[node_count].name_length;
-        names[name_count].kind = vfs_nodes[i].type;
-        names[name_count].flags = vfs_nodes[i].executable;
-        names[name_count].reserved = 0u;
-
-        for (size_t j = 0; j < FS_MAX_CONTENT; j++) {
-            nodes[node_count].content[j] = '\0';
-        }
-        for (size_t j = 0; j < vfs_nodes[i].content_length && j + 1 < FS_MAX_CONTENT; j++) {
-            nodes[node_count].content[j] = vfs_nodes[i].content[j];
-        }
-
-        node_count++;
-        name_count++;
-    }
-
-    superblock->node_count = (uint32_t)node_count;
-    superblock->name_count = (uint32_t)name_count;
-    superblock->dirty_generation = fs_current_stats.dirty_nodes;
-    *node_count_out = node_count;
-    *name_count_out = name_count;
-    return 0;
-}
-
-int vfs_disk_write_image_with_layout(const void* superblock, const void* nodes, size_t node_count, const void* names, size_t name_count) {
-    const uint8_t* superblock_bytes = (const uint8_t*)superblock;
-    const uint8_t* node_bytes = (const uint8_t*)nodes;
-    const uint8_t* name_bytes = (const uint8_t*)names;
-    size_t superblock_size = sizeof(struct fs_disk_superblock);
-    size_t node_size = sizeof(struct fs_disk_node);
-    size_t name_size = sizeof(struct fs_disk_name_entry);
-    size_t offset = 0;
-
-    for (size_t i = 0; i < sizeof(vfs_disk_image); i++) {
-        vfs_disk_image[i] = 0;
-    }
-
-    if (superblock_size > sizeof(vfs_disk_image)) {
-        return -1;
-    }
-
-    for (size_t i = 0; i < superblock_size; i++) {
-        vfs_disk_image[offset++] = superblock_bytes[i];
-    }
-
-    size_t node_bytes_total = node_count * node_size;
-    if (offset + node_bytes_total >= sizeof(vfs_disk_image)) {
-        return -1;
-    }
-    for (size_t i = 0; i < node_bytes_total; i++) {
-        vfs_disk_image[offset++] = node_bytes[i];
-    }
-
-    size_t name_bytes_total = name_count * name_size;
-    if (offset + name_bytes_total >= sizeof(vfs_disk_image)) {
-        return -1;
-    }
-    for (size_t i = 0; i < name_bytes_total; i++) {
-        vfs_disk_image[offset++] = name_bytes[i];
-    }
-
-    if (!disk_write_sectors(0u, (uint8_t)(sizeof(vfs_disk_image) / FS_DISK_BLOCK_SIZE), vfs_disk_image)) {
-        return -1;
-    }
-
-    return 0;
-}
-
-int vfs_disk_write_image(void) {
-    struct fs_disk_superblock superblock;
-    struct fs_disk_node nodes[VFS_NODE_CAPACITY];
-    struct fs_disk_name_entry names[VFS_NODE_CAPACITY];
-    size_t node_count = 0;
-    size_t name_count = 0;
-
-    if (vfs_disk_export(&superblock, nodes, VFS_NODE_CAPACITY, &node_count, names, VFS_NODE_CAPACITY, &name_count) != 0) {
-        return -1;
-    }
-
-    return vfs_disk_write_image_with_layout(&superblock, nodes, node_count, names, name_count);
-}
-
-int vfs_disk_read_image(void* superblock_out, void* nodes_out, size_t nodes_capacity, void* names_out, size_t names_capacity) {
-    if (superblock_out == 0 || nodes_out == 0 || names_out == 0) {
-        return -1;
-    }
-
-    if (!disk_read_sectors(0u, (uint8_t)(sizeof(vfs_disk_image) / FS_DISK_BLOCK_SIZE), vfs_disk_image)) {
-        return -1;
-    }
-
-    const struct fs_disk_superblock* superblock = (const struct fs_disk_superblock*)vfs_disk_image;
-    size_t offset = sizeof(struct fs_disk_superblock);
-    size_t node_size = sizeof(struct fs_disk_node);
-    size_t name_size = sizeof(struct fs_disk_name_entry);
-    struct fs_disk_node* nodes = (struct fs_disk_node*)nodes_out;
-    struct fs_disk_name_entry* names = (struct fs_disk_name_entry*)names_out;
-
-    if (offset + nodes_capacity * node_size >= sizeof(vfs_disk_image)) {
-        return -1;
-    }
-
-    *(struct fs_disk_superblock*)superblock_out = *superblock;
-
-    size_t node_count = superblock->node_count;
-    if (node_count > nodes_capacity) {
-        node_count = nodes_capacity;
-    }
-
-    for (size_t i = 0; i < node_count; i++) {
-        const struct fs_disk_node* disk_node = (const struct fs_disk_node*)(vfs_disk_image + offset + i * node_size);
-        nodes[i] = *disk_node;
-    }
-
-    offset += superblock->node_count * node_size;
-    if (offset >= sizeof(vfs_disk_image)) {
-        return -1;
-    }
-
-    size_t name_count = superblock->name_count;
-    if (name_count > names_capacity) {
-        name_count = names_capacity;
-    }
-
-    for (size_t i = 0; i < name_count; i++) {
-        const struct fs_disk_name_entry* disk_name = (const struct fs_disk_name_entry*)(vfs_disk_image + offset + i * name_size);
-        names[i] = *disk_name;
-    }
-
-    return 0;
-}
-
-void vfs_disk_import(const void* nodes, size_t node_count) {
-    const struct fs_disk_node* disk_nodes = (const struct fs_disk_node*)nodes;
-    for (size_t i = 0; i < VFS_NODE_CAPACITY; i++) {
-        vfs_nodes[i].in_use = 0;
-        vfs_nodes[i].name[0] = '\0';
-        vfs_nodes[i].content[0] = '\0';
-        vfs_nodes[i].content_length = 0;
-        vfs_nodes[i].first_child_index = -1;
-        vfs_nodes[i].next_sibling_index = -1;
-        vfs_nodes[i].parent_index = -1;
-        vfs_nodes[i].type = VFS_NODE_DIR;
-        vfs_nodes[i].executable = 0;
-    }
-
-    vfs_root_index = 0;
-    if (node_count == 0) {
-        vfs_init();
-        return;
-    }
-
-    for (size_t i = 0; i < node_count && i < VFS_NODE_CAPACITY; i++) {
-        vfs_nodes[i].in_use = disk_nodes[i].in_use;
-        vfs_nodes[i].type = (disk_nodes[i].kind == FS_NODE_EXECUTABLE) ? VFS_NODE_EXECUTABLE : (disk_nodes[i].kind == FS_NODE_FILE ? VFS_NODE_FILE : VFS_NODE_DIR);
-        vfs_nodes[i].executable = disk_nodes[i].executable;
-        vfs_nodes[i].parent_index = disk_nodes[i].parent_index;
-        vfs_nodes[i].first_child_index = disk_nodes[i].first_child_index;
-        vfs_nodes[i].next_sibling_index = disk_nodes[i].next_sibling_index;
-        vfs_nodes[i].content_length = disk_nodes[i].content_length;
-        size_t name_length = 0;
-        while (name_length + 1 < VFS_NAME_CAPACITY && disk_nodes[i].name[name_length] != '\0') {
-            vfs_nodes[i].name[name_length] = disk_nodes[i].name[name_length];
-            name_length++;
-        }
-        vfs_nodes[i].name[name_length] = '\0';
-        size_t content_length = disk_nodes[i].content_length;
-        if (content_length >= VFS_CONTENT_CAPACITY) {
-            content_length = VFS_CONTENT_CAPACITY - 1;
-        }
-        for (size_t j = 0; j < content_length; j++) {
-            vfs_nodes[i].content[j] = disk_nodes[i].content[j];
-        }
-        vfs_nodes[i].content[content_length] = '\0';
-    }
-
-    if (!vfs_nodes[0].in_use) {
-        vfs_init();
+        int parent = vfs_nodes[i].parent_index;
+        vfs_nodes[i].next_sibling_index = vfs_nodes[parent].first_child_index;
+        vfs_nodes[parent].first_child_index = (int)i;
     }
     vfs_stats_refresh();
+    fs_current_stats.dirty_nodes = 0u;
+    return 0;
 }
 
 const char* vfs_node_type_name(uint8_t type) {

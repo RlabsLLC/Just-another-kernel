@@ -1,8 +1,8 @@
 #include <stddef.h>
 
-#include "../../kernel_utils.h"
+#include "../../kernel/kernel_utils.h"
 #include "Plugins.h"
-#include "VirtualFS.h"
+#include "FileSystem.h"
 
 struct plugin_entry {
     const char* path;
@@ -34,12 +34,12 @@ int plugin_register(const char* path, plugin_handler handler) {
 }
 
 static int plugin_ensure_directory(const char* path) {
-    int index = vfs_lookup(path);
+    int index = filesystem_lookup(path);
     if (index >= 0) {
-        const struct vfs_node* node = vfs_get_node(index);
-        return node != 0 && node->type == VFS_NODE_DIR ? 0 : -1;
+        const struct fs_node* node = filesystem_get_node(index);
+        return node != 0 && node->type == FILESYSTEM_NODE_DIR ? 0 : -1;
     }
-    return vfs_create_dir(path) < 0 ? -1 : 0;
+    return filesystem_create_dir(path) < 0 ? -1 : 0;
 }
 
 int plugins_init(void) {
@@ -52,12 +52,13 @@ int plugins_init(void) {
         plugin_ensure_directory("/proc") != 0) {
         return -1;
     }
-    if (vfs_create_file("/etc/hostname") < 0 && vfs_lookup("/etc/hostname") < 0) {
+    if (filesystem_create_file("/etc/hostname") < 0 &&
+        filesystem_lookup("/etc/hostname") < 0) {
         return -1;
     }
-    if (vfs_write("/etc/hostname", "jak") < 0 ||
-        vfs_create_file("/bin/vsh") < 0 ||
-        vfs_mark_executable("/bin/vsh") < 0 ||
+    if (filesystem_write("/etc/hostname", "jak") < 0 ||
+        filesystem_create_file("/bin/vsh") < 0 ||
+        filesystem_mark_executable("/bin/vsh") < 0 ||
         plugin_register("/bin/vsh", plugin_bootstrap_handler) != 0) {
         return -1;
     }
@@ -80,7 +81,7 @@ int plugin_run_path(const char* path) {
         terminal_write("plugin: missing path\n");
         return -1;
     }
-    int index = vfs_lookup(path);
+    int index = filesystem_lookup(path);
     if (index < 0) {
         terminal_write("plugin: not found: ");
         terminal_write(path);
@@ -88,13 +89,13 @@ int plugin_run_path(const char* path) {
         return -1;
     }
 
-    const struct vfs_node* node = vfs_get_node(index);
+    const struct fs_node* node = filesystem_get_node(index);
     if (node == 0) {
         terminal_write("plugin: invalid entry\n");
         return -1;
     }
 
-    if (node->type == VFS_NODE_DIR) {
+    if (node->type == FILESYSTEM_NODE_DIR) {
         terminal_write("plugin: cannot run directory: ");
         terminal_write(path);
         terminal_putchar('\n');
@@ -133,7 +134,7 @@ size_t plugins_list(int* node_indexes, size_t capacity) {
     size_t count = 0;
     for (size_t i = 0; i < plugin_count; i++) {
         if (node_indexes != 0 && count < capacity) {
-            node_indexes[count] = vfs_lookup(plugins[i].path);
+            node_indexes[count] = filesystem_lookup(plugins[i].path);
         }
         count++;
     }
